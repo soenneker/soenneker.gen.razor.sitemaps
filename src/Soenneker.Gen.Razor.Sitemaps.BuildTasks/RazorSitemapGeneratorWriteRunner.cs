@@ -106,7 +106,10 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
                 continue;
 
             string content = await _fileUtil.Read(file, log: false, cancellationToken);
-            content = RazorCommentRegex().Replace(content, string.Empty);
+            if (content.Contains("@*", StringComparison.Ordinal))
+                content = RazorCommentRegex().Replace(content, string.Empty);
+            if (!content.Contains("@page", StringComparison.Ordinal))
+                continue;
             MatchCollection routeMatches = PageRegex().Matches(content);
             if (routeMatches.Count == 0)
                 continue;
