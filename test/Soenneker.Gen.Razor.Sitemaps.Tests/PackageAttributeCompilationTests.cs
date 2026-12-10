@@ -69,7 +69,8 @@ public sealed class PackageAttributeCompilationTests
             if (disableAttributeCompile)
                 File.Copy(Path.Combine(source, "SitemapAttribute.cs"), Path.Combine(directory, "SitemapAttribute.cs"));
 
-            string evaluatedItems = await RunDotnet(directory, cancellationToken, "msbuild", "Consumer.csproj", "-getItem:Compile");
+            await RunDotnet(directory, cancellationToken, "msbuild", "Consumer.csproj", "-getItem:Compile", "-getResultOutputFile:compile-items.json");
+            string evaluatedItems = await File.ReadAllTextAsync(Path.Combine(directory, "compile-items.json"), cancellationToken);
             using (JsonDocument document = JsonDocument.Parse(evaluatedItems))
             {
                 int attributeCount = document.RootElement.GetProperty("Items").GetProperty("Compile").EnumerateArray()
