@@ -107,6 +107,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GH__TOKEN }}
         shell: bash
         run: |
-          gh release create "v$BUILD_VERSION" \
-            --title "v$BUILD_VERSION" \
-            --notes "$PACKAGE_RELEASE_NOTES"
+          tag="v$BUILD_VERSION"
+          if ! gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes "$PACKAGE_RELEASE_NOTES"; then
+            # GitHub can create the release even when its API returns a server error.
+            draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            [[ "$draft" == false && "$commit" == "$GITHUB_SHA" ]]
+          fi
