@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -59,22 +60,14 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
                 TryDiscoverFromCompiledAssembly(targetPath, includeUnannotatedPages, out List<SitemapEntry>? compiledEntries))
             {
                 entries = compiledEntries;
+                SelectRoutes(entries);
                 await AddSourceLastModified(entries, projectDir, cancellationToken);
             }
             else
             {
                 entries = await DiscoverFromRazorFiles(projectDir, includeUnannotatedPages, cancellationToken);
+                SelectRoutes(entries);
             }
-
-            entries = entries.Where(entry => !entry.Metadata.Exclude)
-                             .GroupBy(entry => NormalizeUrl(entry.Metadata.Url ?? entry.Route), StringComparer.Ordinal)
-                             .Select(group =>
-                             {
-                                 SitemapEntry selected = group.OrderByDescending(entry => entry.Metadata.HasAnyValue).First();
-                                 return selected with { Route = NormalizeUrl(selected.Metadata.Url ?? selected.Route) };
-                             })
-                             .OrderBy(entry => entry.Route, StringComparer.Ordinal)
-                             .ToList();
 
             bool written = await WriteSitemap(outputFullPath, baseUrl, entries, defaultChangeFrequency, defaultPriority, cancellationToken);
             Console.WriteLine(written
@@ -91,6 +84,26 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
         }
 
         return 0;
+    }
+
+    private static void SelectRoutes(List<SitemapEntry> entries)
+    {
+        var unique = new Dictionary<string, SitemapEntry>(entries.Count, StringComparer.Ordinal);
+        foreach (SitemapEntry entry in entries)
+        {
+            if (entry.Metadata.Exclude)
+                continue;
+
+            string route = NormalizeUrl(entry.Metadata.Url ?? entry.Route);
+            if (!unique.TryAdd(route, entry) && entry.Metadata.HasAnyValue && !unique[route].Metadata.HasAnyValue)
+                unique[route] = entry;
+        }
+
+        entries.Clear();
+        foreach ((string route, SitemapEntry entry) in unique)
+            entries.Add(route == entry.Route ? entry : entry with { Route = route });
+
+        entries.Sort(static (left, right) => string.CompareOrdinal(left.Route, right.Route));
     }
 
     private async ValueTask<List<SitemapEntry>> DiscoverFromRazorFiles(string projectDir, bool includeUnannotatedPages, CancellationToken cancellationToken)
@@ -110,8 +123,8 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
                 content = RazorCommentRegex().Replace(content, string.Empty);
             if (!content.Contains("@page", StringComparison.Ordinal))
                 continue;
-            MatchCollection routeMatches = PageRegex().Matches(content);
-            if (routeMatches.Count == 0)
+            Match routeMatch = PageRegex().Match(content);
+            if (!routeMatch.Success)
                 continue;
 
             SitemapMetadata metadata = ParseRazorSitemapAttribute(content);
@@ -119,10 +132,10 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
                 continue;
 
             string? sourceLastModified = await GetSourceLastModified(file, cancellationToken);
-            string componentName = GetComponentName(projectDir, file);
-            foreach (Match routeMatch in routeMatches)
+            string componentName = GetComponentName(file);
+            for (; routeMatch.Success; routeMatch = routeMatch.NextMatch())
             {
-                string route = routeMatch.Groups["route"].Value.Trim();
+                string route = routeMatch.Groups["route"].ValueSpan.Trim().ToString();
                 if (ShouldIncludeRoute(route, componentName, metadata))
                     entries.Add(new SitemapEntry(route, metadata, componentName, sourceLastModified));
             }
@@ -182,35 +195,22 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
 
     private static IEnumerable<string> SplitAttributeArguments(string arguments)
     {
-        var result = new List<string>();
-        var builder = new StringBuilder();
-        var inString = false;
-
-        foreach (char c in arguments)
+        int start = 0;
+        bool quoted = false;
+        for (int i = 0; i < arguments.Length; i++)
         {
-            if (c == '"')
-                inString = !inString;
-
-            if (c == ',' && !inString)
+            if (arguments[i] == '"')
+                quoted = !quoted;
+            else if (arguments[i] == ',' && !quoted)
             {
-                AddCurrent(builder, result);
-                continue;
+                yield return arguments.AsSpan(start, i - start).Trim().ToString();
+                start = i + 1;
             }
-
-            builder.Append(c);
         }
 
-        AddCurrent(builder, result);
-        return result;
-
-        static void AddCurrent(StringBuilder builder, List<string> result)
-        {
-            string value = builder.ToString().Trim();
-            if (value.Length > 0)
-                result.Add(value);
-            builder.Clear();
-        }
+        yield return arguments.AsSpan(start).Trim().ToString();
     }
+
 
     private async ValueTask AddSourceLastModified(List<SitemapEntry> entries, string projectDir, CancellationToken cancellationToken)
     {
@@ -231,7 +231,7 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
             if (IsExcludedPath(file))
                 continue;
 
-            string componentName = GetComponentName(projectDir, file);
+            string componentName = GetComponentName(file);
             if (!componentNames.Contains(componentName))
                 continue;
 
@@ -256,12 +256,12 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
             using FileStream stream = File.OpenRead(targetPath);
             using var pe = new PEReader(stream);
             MetadataReader reader = pe.GetMetadataReader();
+            var routes = new List<string>();
 
             foreach (TypeDefinitionHandle handle in reader.TypeDefinitions)
             {
                 TypeDefinition type = reader.GetTypeDefinition(handle);
-                string componentName = reader.GetString(type.Name);
-                var routes = new List<string>();
+                routes.Clear();
                 var metadata = SitemapMetadata.Empty;
 
                 foreach (CustomAttributeHandle attributeHandle in type.GetCustomAttributes())
@@ -281,9 +281,10 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
                         routes.Add(route);
                 }
 
-                if (!includeUnannotatedPages && !metadata.HasAnyValue)
+                if (routes.Count == 0 || (!includeUnannotatedPages && !metadata.HasAnyValue))
                     continue;
 
+                string componentName = reader.GetString(type.Name);
                 foreach (string route in routes)
                 {
                     if (ShouldIncludeRoute(route, componentName, metadata))
@@ -312,14 +313,25 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
         if (typeHandle.Kind == HandleKind.TypeReference)
         {
             TypeReference type = reader.GetTypeReference((TypeReferenceHandle)typeHandle);
-            return reader.GetString(type.Namespace) + "." + reader.GetString(type.Name);
+            return MatchAttribute(reader, type.Namespace, type.Name);
         }
 
         if (typeHandle.Kind == HandleKind.TypeDefinition)
         {
             TypeDefinition type = reader.GetTypeDefinition((TypeDefinitionHandle)typeHandle);
-            return reader.GetString(type.Namespace) + "." + reader.GetString(type.Name);
+            return MatchAttribute(reader, type.Namespace, type.Name);
         }
+
+        return null;
+    }
+
+    private static string? MatchAttribute(MetadataReader reader, StringHandle ns, StringHandle name)
+    {
+        MetadataStringComparer comparer = reader.StringComparer;
+        if (comparer.Equals(name, "RouteAttribute") && comparer.Equals(ns, "Microsoft.AspNetCore.Components"))
+            return "Microsoft.AspNetCore.Components.RouteAttribute";
+        if (comparer.Equals(name, "SitemapAttribute") && comparer.Equals(ns, "Soenneker.Razor.Sitemap"))
+            return _sitemapAttributeName;
 
         return null;
     }
@@ -368,14 +380,13 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
 
         var settings = new XmlWriterSettings
         {
-            Async = true,
             Encoding = new UTF8Encoding(false),
             Indent = true
         };
 
         using MemoryStream stream = await _memoryStreamUtil.Get(cancellationToken);
-        await using var writer = XmlWriter.Create(stream, settings);
-        await writer.WriteStartDocumentAsync();
+        using var writer = XmlWriter.Create(stream, settings);
+        writer.WriteStartDocument();
         writer.WriteStartElement("urlset", _sitemapNamespace);
 
         foreach (SitemapEntry entry in entries)
@@ -408,37 +419,59 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
                 writer.WriteElementString("priority", _sitemapNamespace, priority.Value.ToString("0.0##", CultureInfo.InvariantCulture));
             }
 
-            await writer.WriteEndElementAsync();
+            writer.WriteEndElement();
         }
 
-        await writer.WriteEndElementAsync();
-        await writer.WriteEndDocumentAsync();
-        await writer.FlushAsync();
+        writer.WriteEndElement();
+        writer.WriteEndDocument();
+        writer.Flush();
 
-        byte[] content = stream.ToArray();
-        if (await _fileUtil.Exists(outputPath, cancellationToken))
-        {
-            byte[] existingContent = await _fileUtil.ReadToBytes(outputPath, log: false, cancellationToken);
-            if (existingContent.AsSpan().SequenceEqual(content))
-                return false;
-        }
+        if (await _fileUtil.Exists(outputPath, cancellationToken) && await Matches(outputPath, stream, cancellationToken))
+            return false;
 
-        await _fileUtil.WriteAtomically(outputPath, content, log: false, cancellationToken);
+        stream.Position = 0;
+        await _fileUtil.WriteAtomically(outputPath, (destination, token) => new ValueTask(stream.CopyToAsync(destination, token)),
+            log: false, cancellationToken);
 
         return true;
     }
 
+    private async ValueTask<bool> Matches(string path, MemoryStream content, CancellationToken cancellationToken)
+    {
+        await using FileStream file = _fileUtil.OpenRead(path, log: false);
+        if (file.Length != content.Length)
+            return false;
+
+        content.Position = 0;
+        const int chunkSize = 16384;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(chunkSize * 2);
+        try
+        {
+            int count;
+            while ((count = content.Read(buffer, 0, chunkSize)) != 0)
+            {
+                await file.ReadExactlyAsync(buffer.AsMemory(chunkSize, count), cancellationToken);
+                if (!buffer.AsSpan(0, count).SequenceEqual(buffer.AsSpan(chunkSize, count)))
+                    return false;
+            }
+
+            return true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
     private static string BuildLocation(string baseUrl, string route)
     {
-        route = NormalizeUrl(route);
-
         if (!route.StartsWith('/') && Uri.TryCreate(route, UriKind.Absolute, out Uri? absolute))
             return ValidateSitemapUri(absolute, route);
 
         if (string.IsNullOrWhiteSpace(baseUrl))
             throw new InvalidOperationException($"RazorSitemapBaseUrl is required for relative route '{route}'.");
 
-        string combined = baseUrl.TrimEnd('/') + "/" + route.TrimStart('/');
+        string combined = string.Concat(baseUrl.AsSpan().TrimEnd('/'), "/", route.AsSpan().TrimStart('/'));
         if (!Uri.TryCreate(combined, UriKind.Absolute, out Uri? combinedUri))
             throw new InvalidOperationException($"RazorSitemapBaseUrl '{baseUrl}' does not form a valid absolute URL.");
 
@@ -472,10 +505,7 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
             return "/";
 
         url = url.Trim();
-        if (Uri.TryCreate(url, UriKind.Absolute, out _))
-            return url;
-
-        return url.StartsWith('/') ? url : "/" + url;
+        return url.StartsWith('/') || Uri.TryCreate(url, UriKind.Absolute, out _) ? url : "/" + url;
     }
 
     private static bool ShouldIncludeRoute(string? route, string componentName, SitemapMetadata metadata)
@@ -502,10 +532,11 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
 
     private static bool IsDefaultExcludedRoute(string route)
     {
-        string normalized = NormalizeUrl(route).Trim('/').ToLowerInvariant();
-        return normalized.Length == 0
-            ? false
-            : normalized == "error" || normalized == "not-found" || normalized == "notfound" || normalized == "404";
+        ReadOnlySpan<char> normalized = route.AsSpan().Trim().Trim('/');
+        return normalized.Equals("error", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals("not-found", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Equals("notfound", StringComparison.OrdinalIgnoreCase) ||
+               normalized.SequenceEqual("404");
     }
 
     private static bool IsExcludedPath(string path)
@@ -523,11 +554,9 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
         return false;
     }
 
-    private static string GetComponentName(string projectDir, string file)
+    private static string GetComponentName(string file)
     {
-        string relative = Path.GetRelativePath(projectDir, file);
-        string name = Path.GetFileNameWithoutExtension(relative);
-        return name.Replace(".", "_", StringComparison.Ordinal);
+        return Path.GetFileNameWithoutExtension(file).Replace('.', '_');
     }
 
     private static string? GetOptional(IReadOnlyDictionary<string, string> map, string key)
