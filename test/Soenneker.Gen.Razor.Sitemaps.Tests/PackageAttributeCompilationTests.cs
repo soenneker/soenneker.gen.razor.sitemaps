@@ -46,7 +46,7 @@ public sealed class PackageAttributeCompilationTests
                   <Import Project="build/Soenneker.Gen.Razor.Sitemaps.props" />
                   <Import Project="buildTransitive/Soenneker.Gen.Razor.Sitemaps.props" />
                   <PropertyGroup>
-                    <TargetFramework>net10.0</TargetFramework>
+                    <TargetFramework>net11.0</TargetFramework>
                     <Nullable>enable</Nullable>
                     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
                     <DefaultItemExcludes>$(DefaultItemExcludes);build/**;buildTransitive/**</DefaultItemExcludes>
