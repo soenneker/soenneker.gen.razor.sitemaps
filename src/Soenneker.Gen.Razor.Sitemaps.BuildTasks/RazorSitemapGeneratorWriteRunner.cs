@@ -3,7 +3,6 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Linq;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text;
@@ -123,8 +122,7 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
                 content = RazorCommentRegex().Replace(content, string.Empty);
             if (!content.Contains("@page", StringComparison.Ordinal))
                 continue;
-            Match routeMatch = PageRegex().Match(content);
-            if (!routeMatch.Success)
+            if (!PageRegex().IsMatch(content))
                 continue;
 
             SitemapMetadata metadata = ParseRazorSitemapAttribute(content);
@@ -133,11 +131,12 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
 
             string? sourceLastModified = await GetSourceLastModified(file, cancellationToken);
             string componentName = GetComponentName(file);
-            for (; routeMatch.Success; routeMatch = routeMatch.NextMatch())
+            foreach (ValueMatch match in PageRegex().EnumerateMatches(content))
             {
-                string route = routeMatch.Groups["route"].ValueSpan.Trim().ToString();
+                ReadOnlySpan<char> directive = content.AsSpan(match.Index, match.Length);
+                ReadOnlySpan<char> route = directive[(directive.IndexOf('"') + 1)..^1].Trim();
                 if (ShouldIncludeRoute(route, componentName, metadata))
-                    entries.Add(new SitemapEntry(route, metadata, componentName, sourceLastModified));
+                    entries.Add(new SitemapEntry(route.ToString(), metadata, componentName, sourceLastModified));
             }
         }
 
@@ -214,15 +213,16 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
 
     private async ValueTask AddSourceLastModified(List<SitemapEntry> entries, string projectDir, CancellationToken cancellationToken)
     {
-        var componentNames = entries.Where(entry => entry.Metadata.LastModified is null)
-                                    .Select(entry => entry.ComponentName)
-                                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var componentNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (SitemapEntry entry in entries)
+            if (entry.Metadata.LastModified is null) componentNames.Add(entry.ComponentName);
 
         if (componentNames.Count == 0)
             return;
 
         List<string> files = await _directoryUtil.GetFilesByExtension(projectDir, ".razor", recursive: true, cancellationToken);
         var lastModifiedByComponent = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var lookup = componentNames.GetAlternateLookup<ReadOnlySpan<char>>();
 
         foreach (string file in files)
         {
@@ -231,8 +231,9 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
             if (IsExcludedPath(file))
                 continue;
 
-            string componentName = GetComponentName(file);
-            if (!componentNames.Contains(componentName))
+            ReadOnlySpan<char> stem = Path.GetFileNameWithoutExtension(file.AsSpan());
+            if (stem.Contains('.')) stem = GetComponentName(file);
+            if (!lookup.TryGetValue(stem, out string? componentName))
                 continue;
 
             string? lastModified = await GetSourceLastModified(file, cancellationToken);
@@ -508,12 +509,12 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
         return url.StartsWith('/') || Uri.TryCreate(url, UriKind.Absolute, out _) ? url : "/" + url;
     }
 
-    private static bool ShouldIncludeRoute(string? route, string componentName, SitemapMetadata metadata)
+    private static bool ShouldIncludeRoute(ReadOnlySpan<char> route, string componentName, SitemapMetadata metadata)
     {
-        if (string.IsNullOrWhiteSpace(route))
+        if (route.IsWhiteSpace())
             return false;
 
-        if (metadata.Url is null && (route.Contains('{', StringComparison.Ordinal) || route.Contains('*', StringComparison.Ordinal)))
+        if (metadata.Url is null && route.ContainsAny('{', '*'))
             return false;
 
         return metadata.HasAnyValue || (!IsDefaultExcludedComponent(componentName) && !IsDefaultExcludedRoute(route));
@@ -521,7 +522,7 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
 
     private static bool IsDefaultExcludedComponent(string componentName)
     {
-        string name = componentName.TrimStart('_');
+        ReadOnlySpan<char> name = componentName.AsSpan().TrimStart('_');
         return name.Equals("Error", StringComparison.OrdinalIgnoreCase) ||
                name.Equals("NotFound", StringComparison.OrdinalIgnoreCase) ||
                name.Equals("404", StringComparison.OrdinalIgnoreCase) ||
@@ -530,9 +531,9 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
                name.Equals("Imports", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsDefaultExcludedRoute(string route)
+    private static bool IsDefaultExcludedRoute(ReadOnlySpan<char> route)
     {
-        ReadOnlySpan<char> normalized = route.AsSpan().Trim().Trim('/');
+        ReadOnlySpan<char> normalized = route.Trim().Trim('/');
         return normalized.Equals("error", StringComparison.OrdinalIgnoreCase) ||
                normalized.Equals("not-found", StringComparison.OrdinalIgnoreCase) ||
                normalized.Equals("notfound", StringComparison.OrdinalIgnoreCase) ||
@@ -612,7 +613,7 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
         return 1;
     }
 
-    [GeneratedRegex(@"^\s*@page\s+""(?<route>[^""]+)""", RegexOptions.Multiline)]
+    [GeneratedRegex(@"^\s*@page\s+""[^""]+""", RegexOptions.Multiline)]
     private static partial Regex PageRegex();
 
     [GeneratedRegex(@"^\s*@attribute\s+\[(?<attribute>[^\]]*Sitemap(?:Attribute)?[^\]]*)\]", RegexOptions.Multiline)]
