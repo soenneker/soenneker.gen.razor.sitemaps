@@ -155,27 +155,38 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
         if (!match.Success)
             return SitemapMetadata.Empty;
 
-        return ParseAttributeText(match.Groups["attribute"].Value);
+        return ParseAttributeText(match.Groups["attribute"].ValueSpan);
     }
 
-    private static SitemapMetadata ParseAttributeText(string attributeText)
+    private static SitemapMetadata ParseAttributeText(ReadOnlySpan<char> arguments)
     {
-        string arguments = attributeText;
         int open = arguments.IndexOf('(');
         int close = arguments.LastIndexOf(')');
         if (open >= 0 && close > open)
-            arguments = arguments.Substring(open + 1, close - open - 1);
+            arguments = arguments[(open + 1)..close];
 
         var metadata = new SitemapMetadata();
 
-        foreach (string assignment in SplitAttributeArguments(arguments))
+        int start = 0;
+        bool quoted = false;
+        for (int i = 0; i <= arguments.Length; i++)
         {
+            if (i < arguments.Length)
+            {
+                if (arguments[i] == '"')
+                    quoted = !quoted;
+                if (arguments[i] != ',' || quoted)
+                    continue;
+            }
+
+            ReadOnlySpan<char> assignment = arguments[start..i].Trim();
+            start = i + 1;
             int equalsIndex = assignment.IndexOf('=');
             if (equalsIndex <= 0)
                 continue;
 
-            string key = assignment.Substring(0, equalsIndex).Trim();
-            string value = assignment.Substring(equalsIndex + 1).Trim();
+            ReadOnlySpan<char> key = assignment[..equalsIndex].Trim();
+            ReadOnlySpan<char> value = assignment[(equalsIndex + 1)..].Trim();
 
             if (key.Equals("Exclude", StringComparison.OrdinalIgnoreCase))
                 metadata.Exclude = TryParseBoolean(value, false);
@@ -190,24 +201,6 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
         }
 
         return metadata;
-    }
-
-    private static IEnumerable<string> SplitAttributeArguments(string arguments)
-    {
-        int start = 0;
-        bool quoted = false;
-        for (int i = 0; i < arguments.Length; i++)
-        {
-            if (arguments[i] == '"')
-                quoted = !quoted;
-            else if (arguments[i] == ',' && !quoted)
-            {
-                yield return arguments.AsSpan(start, i - start).Trim().ToString();
-                start = i + 1;
-            }
-        }
-
-        yield return arguments.AsSpan(start).Trim().ToString();
     }
 
 
@@ -565,28 +558,28 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
         return map.TryGetValue(key, out string? value) && !string.IsNullOrWhiteSpace(value) ? value.Trim().Trim('"') : null;
     }
 
-    private static string? Unquote(string value)
+    private static string Unquote(ReadOnlySpan<char> value)
     {
         value = value.Trim();
         if (value.StartsWith("@\"", StringComparison.Ordinal))
-            value = value.Substring(1);
+            value = value[1..];
         if (value.Length >= 2 && value[0] == '"' && value[value.Length - 1] == '"')
-            value = value.Substring(1, value.Length - 2);
-        return value.Replace("\\\"", "\"", StringComparison.Ordinal);
+            value = value[1..^1];
+        return value.ToString().Replace("\\\"", "\"", StringComparison.Ordinal);
     }
 
-    private static bool TryParseBoolean(string? value, bool defaultValue)
+    private static bool TryParseBoolean(ReadOnlySpan<char> value, bool defaultValue)
     {
-        if (string.IsNullOrWhiteSpace(value))
+        if (value.IsWhiteSpace())
             return defaultValue;
 
         value = value.Trim().Trim('"');
         return bool.TryParse(value, out bool result) ? result : defaultValue;
     }
 
-    private static double? TryParseNullableDouble(string? value)
+    private static double? TryParseNullableDouble(ReadOnlySpan<char> value)
     {
-        if (string.IsNullOrWhiteSpace(value))
+        if (value.IsWhiteSpace())
             return null;
 
         value = value.Trim().Trim('"');
@@ -595,7 +588,7 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
 
     private static Dictionary<string, string> ParseArgs(string[] args)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<string, string>(args.Length / 2, StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i].StartsWith("--", StringComparison.Ordinal) && i + 1 < args.Length)
