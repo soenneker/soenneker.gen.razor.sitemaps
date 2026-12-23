@@ -1,3 +1,8 @@
+using Soenneker.Utils.Path;
+using Soenneker.Utils.Directory.Abstract;
+using Soenneker.Utils.MemoryStream;
+using Microsoft.Extensions.Logging.Abstractions;
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -10,13 +15,17 @@ namespace Soenneker.Gen.Razor.Sitemaps.Tests;
 
 public sealed class PackageAttributeCompilationTests
 {
+    private static readonly IDirectoryUtil _directories = new Soenneker.Utils.Directory.DirectoryUtil(new PathUtil(), NullLogger<Soenneker.Utils.Directory.DirectoryUtil>.Instance);
+
+    private static readonly IFileUtil _files = new Soenneker.Utils.File.FileUtil(NullLogger<Soenneker.Utils.File.FileUtil>.Instance, new MemoryStreamUtil());
+
     [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Razor_consumer_compiles_with_package_imports(bool disableAttributeCompile, CancellationToken cancellationToken)
     {
         DirectoryInfo? repository = new(AppContext.BaseDirectory);
-        while (repository != null && !Directory.Exists(Path.Combine(repository.FullName, "src", "Soenneker.Gen.Razor.Sitemaps")))
+        while (repository != null && !await _directories.Exists(Path.Combine(repository.FullName, "src", "Soenneker.Gen.Razor.Sitemaps"), cancellationToken))
             repository = repository.Parent;
 
         if (repository == null)
@@ -24,14 +33,14 @@ public sealed class PackageAttributeCompilationTests
 
         string source = Path.Combine(repository.FullName, "src", "Soenneker.Gen.Razor.Sitemaps");
         string directory = Path.Combine(Path.GetTempPath(), "sitemap-consumer-" + Guid.NewGuid());
-        Directory.CreateDirectory(directory);
+        await _directories.Create(directory, cancellationToken: cancellationToken);
         try
         {
             // Reproduce both NuGet import locations, including the packaged generated-source filename.
             foreach (string folder in new[] { "build", "buildTransitive" })
             {
                 string destination = Path.Combine(directory, folder);
-                Directory.CreateDirectory(destination);
+                await _directories.Create(destination, cancellationToken: cancellationToken);
                 foreach (string extension in new[] { "props", "targets" })
                     File.Copy(Path.Combine(source, "Soenneker.Gen.Razor.Sitemaps." + extension),
                         Path.Combine(destination, "Soenneker.Gen.Razor.Sitemaps." + extension));
@@ -60,17 +69,17 @@ public sealed class PackageAttributeCompilationTests
                   <Import Project="buildTransitive/Soenneker.Gen.Razor.Sitemaps.targets" />
                 </Project>
                 """;
-            await File.WriteAllTextAsync(Path.Combine(directory, "Consumer.csproj"), project, cancellationToken);
-            await File.WriteAllTextAsync(Path.Combine(directory, "Page.razor"), """
+            await _files.Write(Path.Combine(directory, "Consumer.csproj"), project, cancellationToken: cancellationToken);
+            await _files.Write(Path.Combine(directory, "Page.razor"), """
                 @page "/example"
                 @attribute [Soenneker.Razor.Sitemap.Sitemap(Url = "/canonical/")]
                 <p>Example</p>
-                """, cancellationToken);
+                """, cancellationToken: cancellationToken);
             if (disableAttributeCompile)
                 File.Copy(Path.Combine(source, "SitemapAttribute.cs"), Path.Combine(directory, "SitemapAttribute.cs"));
 
             await RunDotnet(directory, cancellationToken, "msbuild", "Consumer.csproj", "-getItem:Compile", "-getResultOutputFile:compile-items.json");
-            string evaluatedItems = await File.ReadAllTextAsync(Path.Combine(directory, "compile-items.json"), cancellationToken);
+            string evaluatedItems = await _files.Read(Path.Combine(directory, "compile-items.json"), cancellationToken: cancellationToken);
             using (JsonDocument document = JsonDocument.Parse(evaluatedItems))
             {
                 int attributeCount = document.RootElement.GetProperty("Items").GetProperty("Compile").EnumerateArray()
@@ -84,7 +93,7 @@ public sealed class PackageAttributeCompilationTests
         }
         finally
         {
-            Directory.Delete(directory, recursive: true);
+            await _directories.Delete(directory);
         }
     }
 

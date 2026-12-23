@@ -241,12 +241,12 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
         }
     }
 
-    private static bool TryDiscoverFromCompiledAssembly(string targetPath, bool includeUnannotatedPages, out List<SitemapEntry> entries)
+    private bool TryDiscoverFromCompiledAssembly(string targetPath, bool includeUnannotatedPages, out List<SitemapEntry> entries)
     {
         entries = [];
         try
         {
-            using FileStream stream = File.OpenRead(targetPath);
+            using FileStream stream = _fileUtil.OpenRead(targetPath);
             using var pe = new PEReader(stream);
             MetadataReader reader = pe.GetMetadataReader();
             var routes = new List<string>();

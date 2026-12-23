@@ -1,3 +1,6 @@
+using Soenneker.Utils.Path;
+using Microsoft.Extensions.Logging.Abstractions;
+using Soenneker.Utils.Directory.Abstract;
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -16,11 +19,13 @@ namespace Soenneker.Gen.Razor.Sitemaps.Tests;
 
 public sealed class CompiledMetadataTests
 {
+    private static readonly IDirectoryUtil _directories = new Soenneker.Utils.Directory.DirectoryUtil(new PathUtil(), NullLogger<Soenneker.Utils.Directory.DirectoryUtil>.Instance);
+
     [Test]
     public async ValueTask Reads_compiled_attributes_without_dependencies(CancellationToken cancellationToken)
     {
         string directory = Path.Combine(Path.GetTempPath(), "sitemap-metadata-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
+        await _directories.Create(directory, cancellationToken: cancellationToken);
         try
         {
             string assembly = Path.Combine(directory, "components.dll");
@@ -63,7 +68,7 @@ public sealed class CompiledMetadataTests
         }
         finally
         {
-            Directory.Delete(directory, recursive: true);
+            await _directories.Delete(directory);
         }
     }
 }
