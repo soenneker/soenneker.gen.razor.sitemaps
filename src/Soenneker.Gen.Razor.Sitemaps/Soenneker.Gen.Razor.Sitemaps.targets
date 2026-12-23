@@ -31,15 +31,28 @@
         <_RazorSitemapIncludeUnannotatedPagesArg> --includeUnannotatedPages &quot;$(RazorSitemapIncludeUnannotatedPages)&quot;</_RazorSitemapIncludeUnannotatedPagesArg>
     </PropertyGroup>
 
-    <ItemGroup>
-        <_RazorSitemapGeneratorInputs Include="$(_RazorSitemapProjectDir)\**\*.razor"
-                                      Exclude="$(_RazorSitemapProjectDir)\bin\**;$(_RazorSitemapProjectDir)\obj\**" />
-    </ItemGroup>
+    <Target Name="_PrepareRazorSitemapInputs"
+            Condition="'$(DesignTimeBuild)'!='true' and '$(IsCrossTargetingBuild)'!='true' and '$(RazorSitemapEnabled)'=='true'">
+        <PropertyGroup>
+            <_RazorSitemapCache>$(IntermediateOutputPath)$(MSBuildProjectName).RazorSitemap</_RazorSitemapCache>
+        </PropertyGroup>
+        <ItemGroup>
+            <_RazorSitemapGeneratorInputs Include="$(_RazorSitemapProjectDir)/**/*.razor"
+                Exclude="$(_RazorSitemapProjectDir)/**/bin/**;$(_RazorSitemapProjectDir)/**/obj/**;$(_RazorSitemapProjectDir)/**/node_modules/**;$(_RazorSitemapProjectDir)/**/.git/**" />
+            <FileWrites Include="$(_RazorSitemapCache).inputs;$(_RazorSitemapCache).stamp" />
+        </ItemGroup>
+        <MakeDir Directories="$(IntermediateOutputPath)" />
+        <WriteLinesToFile File="$(_RazorSitemapCache).inputs" Overwrite="true" WriteOnlyWhenDifferent="true"
+            Lines="$(TargetPath);$(RazorSitemapBuildTasksExecutablePath);$(RazorSitemapOutputPath);$(RazorSitemapBaseUrl);$(RazorSitemapIncludeUnannotatedPages);$(RazorSitemapDefaultChangeFrequency);$(RazorSitemapDefaultPriority);@(_RazorSitemapGeneratorInputs)" />
+        <Delete Files="$(_RazorSitemapCache).stamp" Condition="!Exists('$(RazorSitemapOutputPath)')" />
+    </Target>
 
+    <!-- XML is only rewritten when its contents change. Track successful scans separately. -->
     <Target Name="RunRazorSitemapGeneratorBuildTasks"
+            DependsOnTargets="_PrepareRazorSitemapInputs"
             AfterTargets="Build"
-            Inputs="@(_RazorSitemapGeneratorInputs);$(TargetPath);$(MSBuildProjectFullPath);$(RazorSitemapBuildTasksExecutablePath)"
-            Outputs="$(RazorSitemapOutputPath)"
+            Inputs="$(_RazorSitemapCache).inputs;$(MSBuildThisFileFullPath);@(_RazorSitemapGeneratorInputs);$(TargetPath);$(MSBuildProjectFullPath);$(RazorSitemapBuildTasksExecutablePath)"
+            Outputs="$(_RazorSitemapCache).stamp"
             Condition="'$(DesignTimeBuild)'!='true' and '$(IsCrossTargetingBuild)'!='true' and '$(RazorSitemapEnabled)'=='true'">
 
         <Message Importance="high" Text="Running Soenneker.Gen.Razor.Sitemaps BuildTasks: projectDir=$(_RazorSitemapProjectDir) output=$(RazorSitemapOutputPath)" />
@@ -58,6 +71,7 @@
               StandardOutputImportance="high"
               StandardErrorImportance="high"
               Command='&quot;$(RazorSitemapBuildTasksExecutablePath)&quot; --targetPath &quot;$(TargetPath)&quot; --projectDir &quot;$(_RazorSitemapProjectDir)&quot;$(_RazorSitemapBaseUrlArg)$(_RazorSitemapOutputPathArg)$(_RazorSitemapDefaultChangeFrequencyArg)$(_RazorSitemapDefaultPriorityArg)$(_RazorSitemapIncludeUnannotatedPagesArg)' />
+        <Touch Files="$(_RazorSitemapCache).stamp" AlwaysCreate="true" />
     </Target>
     <Target Name="ValidateSoennekerGenRazorSitemapsTargetFramework" BeforeTargets="PrepareForBuild;CoreCompile"
             Condition="'$(TargetFramework)' != '' and '$(IsCrossTargetingBuild)' != 'true'">

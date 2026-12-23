@@ -3,6 +3,8 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Enumeration;
+using System.Linq;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text;
@@ -107,39 +109,40 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
 
     private async ValueTask<List<SitemapEntry>> DiscoverFromRazorFiles(string projectDir, bool includeUnannotatedPages, CancellationToken cancellationToken)
     {
-        var entries = new List<SitemapEntry>();
-        List<string> files = await _directoryUtil.GetFilesByExtension(projectDir, ".razor", recursive: true, cancellationToken);
-
-        foreach (string file in files)
+        string[] files = EnumerateRazorFiles(projectDir).ToArray();
+        var byFile = new List<SitemapEntry>?[files.Length];
+        await Parallel.ForAsync(0, files.Length, new ParallelOptions
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            if (IsExcludedPath(file))
-                continue;
-
-            string content = await _fileUtil.Read(file, log: false, cancellationToken);
+            MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8),
+            CancellationToken = cancellationToken
+        }, async (index, token) =>
+        {
+            string file = files[index];
+            string content = await _fileUtil.Read(file, log: false, token);
             if (content.Contains("@*", StringComparison.Ordinal))
                 content = RazorCommentRegex().Replace(content, string.Empty);
-            if (!content.Contains("@page", StringComparison.Ordinal))
-                continue;
-            if (!PageRegex().IsMatch(content))
-                continue;
+            if (!content.Contains("@page", StringComparison.Ordinal) || !PageRegex().IsMatch(content))
+                return;
 
             SitemapMetadata metadata = ParseRazorSitemapAttribute(content);
             if (!includeUnannotatedPages && !metadata.HasAnyValue)
-                continue;
+                return;
 
-            string? sourceLastModified = await GetSourceLastModified(file, cancellationToken);
+            string? sourceLastModified = metadata.LastModified is null ? await GetSourceLastModified(file, token) : null;
             string componentName = GetComponentName(file);
             foreach (ValueMatch match in PageRegex().EnumerateMatches(content))
             {
                 ReadOnlySpan<char> directive = content.AsSpan(match.Index, match.Length);
                 ReadOnlySpan<char> route = directive[(directive.IndexOf('"') + 1)..^1].Trim();
                 if (ShouldIncludeRoute(route, componentName, metadata))
-                    entries.Add(new SitemapEntry(route.ToString(), metadata, componentName, sourceLastModified));
+                    (byFile[index] ??= []).Add(new SitemapEntry(route.ToString(), metadata, componentName, sourceLastModified));
             }
-        }
+        });
 
+        // Duplicate routes retain their original discovery order regardless of worker completion.
+        var entries = new List<SitemapEntry>();
+        foreach (List<SitemapEntry>? pages in byFile)
+            if (pages is not null) entries.AddRange(pages);
         return entries;
     }
 
@@ -213,16 +216,12 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
         if (componentNames.Count == 0)
             return;
 
-        List<string> files = await _directoryUtil.GetFilesByExtension(projectDir, ".razor", recursive: true, cancellationToken);
         var lastModifiedByComponent = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var lookup = componentNames.GetAlternateLookup<ReadOnlySpan<char>>();
 
-        foreach (string file in files)
+        foreach (string file in EnumerateRazorFiles(projectDir))
         {
             cancellationToken.ThrowIfCancellationRequested();
-
-            if (IsExcludedPath(file))
-                continue;
 
             ReadOnlySpan<char> stem = Path.GetFileNameWithoutExtension(file.AsSpan());
             if (stem.Contains('.')) stem = GetComponentName(file);
@@ -533,19 +532,19 @@ public sealed partial class RazorSitemapGeneratorWriteRunner : Abstract.IRazorSi
                normalized.SequenceEqual("404");
     }
 
-    private static bool IsExcludedPath(string path)
+    private static IEnumerable<string> EnumerateRazorFiles(string directory)
     {
-        ReadOnlySpan<char> remaining = path.AsSpan();
-        foreach (Range range in remaining.SplitAny("/\\"))
+        var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = 0 };
+        return new FileSystemEnumerable<string>(directory, static (ref FileSystemEntry entry) => entry.ToFullPath(), options)
         {
-            ReadOnlySpan<char> segment = remaining[range];
-            if (segment.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
-                segment.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
-                segment.Equals("node_modules", StringComparison.OrdinalIgnoreCase) ||
-                segment.Equals(".git", StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
+            ShouldRecursePredicate = static (ref FileSystemEntry entry) =>
+                !entry.FileName.Equals("obj", StringComparison.OrdinalIgnoreCase) &&
+                !entry.FileName.Equals("bin", StringComparison.OrdinalIgnoreCase) &&
+                !entry.FileName.Equals("node_modules", StringComparison.OrdinalIgnoreCase) &&
+                !entry.FileName.Equals(".git", StringComparison.OrdinalIgnoreCase),
+            ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
+                !entry.IsDirectory && entry.FileName.EndsWith(".razor", StringComparison.OrdinalIgnoreCase)
+        };
     }
 
     private static string GetComponentName(string file)
